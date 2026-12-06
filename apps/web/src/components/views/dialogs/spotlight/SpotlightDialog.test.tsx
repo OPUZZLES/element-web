@@ -21,7 +21,7 @@ import {
 } from "matrix-js-sdk/src/matrix";
 import { KnownMembership } from "matrix-js-sdk/src/types";
 import { sanitizeHtml } from "@element-hq/element-web-shared-utils";
-import { act, fireEvent, render, screen, waitFor } from "test-utils-rtl";
+import { act, fireEvent, render, screen, waitFor, within } from "test-utils-rtl";
 import { flushPromisesWithFakeTimers, mkRoom, stubClient } from "test-utils";
 
 import SpotlightDialog from "./SpotlightDialog";
@@ -35,6 +35,7 @@ import { SettingLevel } from "../../../../settings/SettingLevel";
 import defaultDispatcher from "../../../../dispatcher/dispatcher";
 import SdkConfig from "../../../../SdkConfig";
 import { Action } from "../../../../dispatcher/actions";
+import { BreadcrumbsStore } from "../../../../stores/BreadcrumbsStore";
 import { MetaSpace } from "../../../../stores/spaces";
 import { SDKContextClass } from "../../../../contexts/SDKContextClass";
 import { shouldShowComponent } from "../../../../customisations/helpers/UIComponents";
@@ -761,6 +762,234 @@ describe("Spotlight Dialog", () => {
                 initialText: "search term",
             }),
         );
+    });
+
+    describe("paging through options", () => {
+        async function renderDialog(initialText?: string, initialFilter?: Filter) {
+            vi.mocked(mockedClient.isVersionSupported).mockResolvedValue(true);
+            const onKeyDown = vi.fn();
+            render(
+                <div onKeyDown={onKeyDown}>
+                    <SpotlightDialog initialText={initialText} initialFilter={initialFilter} onFinished={() => null} />
+                </div>,
+            );
+            await act(async () => {
+                vi.advanceTimersByTime(200);
+                await flushPromisesWithFakeTimers();
+            });
+            return {
+                input: screen.getByRole("textbox", { name: "Search" }),
+                listbox: screen.getByRole("listbox"),
+                onKeyDown,
+            };
+        }
+
+        function mockLayout(
+            listbox: HTMLElement,
+            rows: Array<[option: HTMLElement, top: number, height: number]>,
+            scrollHeight = 330,
+        ): void {
+            Object.defineProperties(listbox, {
+                clientHeight: { value: 100 },
+                clientTop: { value: 2 },
+                scrollHeight: { value: scrollHeight },
+            });
+            vi.spyOn(listbox, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 20, 300, 102));
+            for (const [option, top, height] of rows) {
+                vi.spyOn(option, "getBoundingClientRect").mockImplementation(
+                    () => new DOMRect(0, 22 + top - listbox.scrollTop, 300, height),
+                );
+            }
+        }
+
+        function expectSelection(input: HTMLElement, option: HTMLElement): void {
+            expect(input).toHaveFocus();
+            expect(input).toHaveAttribute("aria-activedescendant", option.id);
+            expect(option).toHaveAttribute("aria-selected", "true");
+        }
+
+        it("moves a full viewport across sections in either direction and keeps focus in the search box", async () => {
+            const { input, listbox, onKeyDown } = await renderDialog("test23");
+            const [room, publicSpaces, publicRooms, people, messages] = within(listbox).getAllByRole("option");
+            // The results and search shortcuts have different row heights and a gap for the section heading.
+            mockLayout(listbox, [
+                [room, 36, 36],
+                [publicSpaces, 104, 25],
+                [publicRooms, 151, 29],
+                [people, 196, 66],
+                [messages, 285, 35],
+            ]);
+            listbox.scrollTop = 12;
+            expectSelection(input, room);
+
+            const scrollIntoView = vi.spyOn(publicRooms, "scrollIntoView");
+            expect(fireEvent.keyDown(input, { key: "PageDown" })).toBe(false);
+            expect(listbox.scrollTop).toBe(112);
+            expectSelection(input, publicRooms);
+            expect(listbox).toHaveAttribute("aria-activedescendant", publicRooms.id);
+            expect(room).toHaveAttribute("aria-selected", "false");
+            expect(scrollIntoView).not.toHaveBeenCalled();
+
+            expect(fireEvent.keyDown(input, { key: "PageUp" })).toBe(false);
+            expect(listbox.scrollTop).toBe(12);
+            expectSelection(input, room);
+            expect(onKeyDown).not.toHaveBeenCalled();
+        });
+
+        it.each([10, 0])("selects the first option when paging up from scrollTop %i", async (scrollTop) => {
+            const { input, listbox } = await renderDialog();
+            const [first, second] = within(listbox).getAllByRole("option");
+            mockLayout(listbox, [
+                [first, 12, 30],
+                [second, 48, 30],
+            ]);
+            listbox.scrollTop = scrollTop;
+            fireEvent.focus(second);
+            expectSelection(input, second);
+
+            fireEvent.keyDown(input, { key: "PageUp" });
+
+            expect(listbox.scrollTop).toBe(0);
+            expectSelection(input, first);
+        });
+
+        it.each([140, 150])("selects the last option when paging down from scrollTop %i", async (scrollTop) => {
+            const { input, listbox } = await renderDialog();
+            const options = within(listbox).getAllByRole("option");
+            const [penultimate, last] = options.slice(-2);
+            mockLayout(
+                listbox,
+                [
+                    [penultimate, 155, 30],
+                    [last, 200, 30],
+                ],
+                250,
+            );
+            listbox.scrollTop = scrollTop;
+            fireEvent.focus(penultimate);
+            expectSelection(input, penultimate);
+
+            fireEvent.keyDown(input, { key: "PageDown" });
+
+            expect(listbox.scrollTop).toBe(150);
+            expectSelection(input, last);
+        });
+
+        it("uses the first recently viewed tile unless another tile is already selected", async () => {
+            const breadcrumbs = vi.spyOn(BreadcrumbsStore.instance, "rooms", "get").mockReturnValue([testRoom, testDM]);
+            try {
+                const { input, listbox } = await renderDialog();
+                const [firstTile, secondTile] = within(
+                    screen.getByRole("group", { name: "Recently viewed" }),
+                ).getAllByRole("option");
+                const shortcut = within(listbox).getByRole("option", { name: "Public spaces" });
+                mockLayout(listbox, [
+                    [firstTile, 100, 58],
+                    [secondTile, 100, 58],
+                    [shortcut, 160, 30],
+                ]);
+                listbox.scrollTop = 130;
+                fireEvent.focus(shortcut);
+
+                fireEvent.keyDown(input, { key: "PageUp" });
+
+                expect(listbox.scrollTop).toBe(30);
+                expectSelection(input, firstTile);
+                expect(secondTile).toHaveAttribute("aria-selected", "false");
+
+                listbox.scrollTop = 130;
+                fireEvent.focus(secondTile);
+                fireEvent.keyDown(input, { key: "PageUp" });
+
+                expect(listbox.scrollTop).toBe(30);
+                expectSelection(input, secondTile);
+            } finally {
+                breadcrumbs.mockRestore();
+            }
+        });
+
+        it("skips a disabled option even when it is closest to the target position", async () => {
+            const { input, listbox } = await renderDialog("zzzznothingmatchesthis");
+            const [disabled, publicSpaces, publicRooms] = within(listbox).getAllByRole("option");
+            expect(disabled).toHaveAttribute("aria-disabled", "true");
+            mockLayout(listbox, [
+                [disabled, 50, 35],
+                [publicSpaces, 95, 25],
+                [publicRooms, 145, 30],
+            ]);
+            listbox.scrollTop = 110;
+            fireEvent.focus(publicRooms);
+
+            fireEvent.keyDown(input, { key: "PageUp" });
+
+            expect(listbox.scrollTop).toBe(10);
+            expectSelection(input, publicSpaces);
+        });
+
+        it("keeps selection when the only rendered option is disabled", async () => {
+            const { input, listbox } = await renderDialog("zzzznothingmatchesthis");
+            const noResults = within(listbox).getByRole("option", { name: "No results found" });
+            mockLayout(listbox, [[noResults, 20, 25]]);
+            expectSelection(input, noResults);
+
+            expect(fireEvent.keyDown(input, { key: "PageDown" })).toBe(false);
+
+            expect(listbox.scrollTop).toBe(100);
+            expectSelection(input, noResults);
+        });
+
+        it("consumes the page key when no options are registered", async () => {
+            vi.mocked(mockedClient.publicRooms).mockResolvedValue({ chunk: [] });
+            const { input, listbox } = await renderDialog(undefined, Filter.PublicRooms);
+            expect(within(listbox).queryAllByRole("option")).toHaveLength(0);
+            mockLayout(listbox, [], 100);
+
+            expect(fireEvent.keyDown(input, { key: "PageDown" })).toBe(false);
+
+            expect(listbox.scrollTop).toBe(0);
+            expect(input).toHaveFocus();
+            expect(input).not.toHaveAttribute("aria-activedescendant");
+        });
+
+        it.each(["ctrlKey", "altKey", "metaKey", "shiftKey"])("ignores paging with %s held", async (modifier) => {
+            const { input, listbox, onKeyDown } = await renderDialog();
+            const [first, second] = within(listbox).getAllByRole("option");
+            mockLayout(listbox, [
+                [first, 15, 30],
+                [second, 215, 30],
+            ]);
+            listbox.scrollTop = 100;
+
+            const key = modifier === "ctrlKey" ? "PageUp" : "PageDown";
+            expect(fireEvent.keyDown(input, { key, [modifier]: true })).toBe(true);
+
+            expect(listbox.scrollTop).toBe(100);
+            expectSelection(input, first);
+            expect(onKeyDown).toHaveBeenCalledOnce();
+        });
+
+        it("keeps the selection made by PageDown when search results arrive", async () => {
+            const search = Promise.withResolvers<Awaited<ReturnType<MatrixClient["publicRooms"]>>>();
+            vi.mocked(mockedClient.publicRooms).mockReturnValue(search.promise);
+            const { input, listbox } = await renderDialog("room", Filter.PublicRooms);
+            expect(mockedClient.publicRooms).toHaveBeenCalled();
+            const options = within(listbox).getAllByRole("option");
+            const last = options.at(-1)!;
+            mockLayout(listbox, [[last, 145, 30]], 180);
+            expect(input).not.toHaveAttribute("aria-activedescendant", last.id);
+
+            fireEvent.keyDown(input, { key: "PageDown" });
+            expectSelection(input, last);
+
+            await act(async () => {
+                search.resolve({ chunk: [testPublicRoom], total_room_count_estimate: 1 });
+                await flushPromisesWithFakeTimers();
+            });
+            await act(async () => vi.advanceTimersByTime(200));
+
+            expect(within(listbox).getByRole("option", { name: /Room #247/ })).toBeInTheDocument();
+            expectSelection(input, last);
+        });
     });
 
     describe("keyboard prompt filter and query checks", () => {

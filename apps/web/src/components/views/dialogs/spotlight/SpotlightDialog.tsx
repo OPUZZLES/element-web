@@ -7,7 +7,7 @@ Please see LICENSE files in the repository root for full details.
 */
 
 import { type WebSearch as WebSearchEvent } from "@matrix-org/analytics-events/types/typescript/WebSearch";
-import { capitalize, sum } from "lodash";
+import { capitalize, clamp, sum } from "lodash";
 import {
     type HierarchyRoom,
     type IPublicRoomsChunkRoom,
@@ -62,6 +62,7 @@ import { usePublicRoomDirectory } from "../../../../hooks/usePublicRoomDirectory
 import { useSpaceResults } from "../../../../hooks/useSpaceResults";
 import { useUserDirectory } from "../../../../hooks/useUserDirectory";
 import { getKeyBindingsManager } from "../../../../KeyBindingsManager";
+import { Key } from "../../../../Keyboard";
 import { _t } from "../../../../languageHandler";
 import { MatrixClientPeg } from "../../../../MatrixClientPeg";
 import { PosthogAnalytics } from "../../../../PosthogAnalytics";
@@ -111,6 +112,50 @@ interface IProps {
 
 function nodeIsForRecentlyViewed(node?: HTMLElement): boolean {
     return node?.id?.startsWith("mx_SpotlightDialog_button_recentlyViewed_") === true;
+}
+
+function getVerticalNavigationNodes(nodes: HTMLElement[], activeNode?: HTMLElement): HTMLElement[] {
+    // Treat Recently Viewed as one row, preserving the active tile when already in that row.
+    const recentlyViewedNode = nodeIsForRecentlyViewed(activeNode) ? activeNode : nodes.find(nodeIsForRecentlyViewed);
+    return nodes.filter((node) => node === recentlyViewedNode || !nodeIsForRecentlyViewed(node));
+}
+
+function scrollByPage(
+    container: HTMLElement,
+    nodes: HTMLElement[],
+    activeNode: HTMLElement | undefined,
+    backwards: boolean,
+): HTMLElement | undefined {
+    const { clientHeight, scrollHeight, scrollTop } = container;
+    const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+    const nextScrollTop = clamp(scrollTop + (backwards ? -clientHeight : clientHeight), 0, maxScrollTop);
+    const reachesEdge = nextScrollTop === (backwards ? 0 : maxScrollTop);
+    const navigationNodes = reachesEdge ? nodes : getVerticalNavigationNodes(nodes, activeNode);
+    const options = navigationNodes
+        .filter((node) => node.getAttribute("aria-disabled") !== "true")
+        .map((node) => ({ node, rect: node.getBoundingClientRect() }))
+        .filter(({ rect }) => rect.height > 0);
+
+    // Compare the destination viewport and the options in their current coordinate space.
+    const pageOffset = nextScrollTop - scrollTop;
+    const viewportTop = container.getBoundingClientRect().top + container.clientTop + pageOffset;
+    const targetTop = activeNode ? activeNode.getBoundingClientRect().top + pageOffset : viewportTop;
+    container.scrollTop = nextScrollTop;
+
+    if (reachesEdge) return (backwards ? options[0] : options.at(-1))?.node;
+
+    let closestNode: HTMLElement | undefined;
+    let closestDistance = Infinity;
+    for (const { node, rect } of options) {
+        if (rect.bottom <= viewportTop || rect.top >= viewportTop + clientHeight) continue;
+
+        const distance = Math.abs(rect.top - targetTop);
+        if (distance < closestDistance) {
+            closestNode = node;
+            closestDistance = distance;
+        }
+    }
+    return closestNode;
 }
 
 function getRoomTypes(filter: Filter | null): Set<RoomType | null> {
@@ -1189,6 +1234,14 @@ const SpotlightDialog: React.FC<IProps> = ({ initialText = "", initialFilter = n
         );
     }
 
+    const selectOption = (node: HTMLElement): void => {
+        userMovedSelection.current = true;
+        rovingContext.dispatch({
+            type: RovingStateActionType.SetFocus,
+            payload: { node },
+        });
+    };
+
     const onDialogKeyDown = (ev: KeyboardEvent | React.KeyboardEvent): void => {
         const navigationAction = getKeyBindingsManager().getNavigationAction(ev);
         switch (navigationAction) {
@@ -1197,6 +1250,25 @@ const SpotlightDialog: React.FC<IProps> = ({ initialText = "", initialFilter = n
                 ev.preventDefault();
                 onFinished();
                 break;
+        }
+
+        if (
+            (ev.key === Key.PAGE_UP || ev.key === Key.PAGE_DOWN) &&
+            !ev.ctrlKey &&
+            !ev.altKey &&
+            !ev.metaKey &&
+            !ev.shiftKey
+        ) {
+            ev.stopPropagation();
+            ev.preventDefault();
+
+            const container = scrollContainerRef.current;
+            if (container?.clientHeight) {
+                const { nodes, activeNode } = rovingContext.state;
+                const option = scrollByPage(container, nodes, activeNode, ev.key === Key.PAGE_UP);
+                if (option) selectOption(option);
+            }
+            return;
         }
 
         let node: HTMLElement | undefined;
@@ -1213,20 +1285,12 @@ const SpotlightDialog: React.FC<IProps> = ({ initialText = "", initialFilter = n
                 ev.preventDefault();
 
                 if (rovingContext.state.activeNode && rovingContext.state.nodes.length > 0) {
-                    let nodes = rovingContext.state.nodes;
-                    if (!query && filter === null) {
-                        // If the current selection is not in the recently viewed row then only include the
-                        // first recently viewed so that is the target when the user is switching into recently viewed.
-                        const keptRecentlyViewedRef = nodeIsForRecentlyViewed(rovingContext.state.activeNode)
-                            ? rovingContext.state.activeNode
-                            : nodes.find(nodeIsForRecentlyViewed);
-                        // exclude all other recently viewed items from the list so up/down arrows skip them
-                        nodes = nodes.filter((ref) => ref === keptRecentlyViewedRef || !nodeIsForRecentlyViewed(ref));
-                    }
-
-                    const idx = nodes.indexOf(rovingContext.state.activeNode);
+                    const { activeNode, nodes } = rovingContext.state;
+                    const verticalNodes =
+                        !query && filter === null ? getVerticalNavigationNodes(nodes, activeNode) : nodes;
+                    const idx = verticalNodes.indexOf(activeNode);
                     node = findNextSiblingElement(
-                        nodes,
+                        verticalNodes,
                         idx + (accessibilityAction === KeyBindingAction.ArrowUp ? -1 : 1),
                     );
                 }
@@ -1257,12 +1321,8 @@ const SpotlightDialog: React.FC<IProps> = ({ initialText = "", initialFilter = n
         }
 
         if (node) {
-            userMovedSelection.current = true;
-            rovingContext.dispatch({
-                type: RovingStateActionType.SetFocus,
-                payload: { node },
-            });
-            node?.scrollIntoView({
+            selectOption(node);
+            node.scrollIntoView({
                 block: "nearest",
             });
         }
